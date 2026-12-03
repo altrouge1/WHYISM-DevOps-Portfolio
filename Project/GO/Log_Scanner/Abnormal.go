@@ -20,6 +20,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"runtime"
@@ -74,7 +75,10 @@ func runAbnormalMode(config *Config) {
 	fmt.Println("[SYSTEM] Parallel Scan Complete.")
 }
 
-// Function to process a chunk of the log file by a worker goroutine
+// Function to process a chunk of the log file by a worker goroutine.
+// A worker owns every line whose first byte is in [start, start+size).
+// Lines that start before the chunk belong to the previous worker, and
+// lines that start at or after the chunk end belong to the next worker.
 func processChunk(filePath string, start, size int64, keywords []string, regex *regexp.Regexp, workerID int) {
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -82,31 +86,44 @@ func processChunk(filePath string, start, size int64, keywords []string, regex *
 		return
 	}
 	defer file.Close()
-	// Seek to the start position of the chunk in the file
-	if _, err := file.Seek(start, 0); err != nil {
+
+	chunkEnd := start + size
+	position := start
+	// Start one byte early so that a line beginning exactly at start is kept.
+	// Reading up to the first newline from there skips only the line that
+	// began before this chunk.
+	seekPosition := start
+	if start > 0 {
+		seekPosition = start - 1
+	}
+	if _, err := file.Seek(seekPosition, io.SeekStart); err != nil {
 		fmt.Printf("[Worker %d] [ERROR] Failed to seek file: %v\n", workerID, err)
 		return
 	}
 
 	reader := bufio.NewReader(file)
-	// If not at the beginning, read until the end of the current line to avoid partial lines
 	if start > 0 {
-		_, err := reader.ReadString('\n')
-		if err != nil {
+		skippedBytes, err := reader.ReadBytes('\n')
+		if err != nil && err != io.EOF {
 			fmt.Printf("[Worker %d] [ERROR] Failed to read line: %v\n", workerID, err)
 			return
 		}
+		// position is now the offset of the first line that starts at or after start.
+		position = seekPosition + int64(len(skippedBytes))
 	}
-	// Adjust size to account for the skipped partial line
-	scanner := bufio.NewScanner(reader)
-	buf := make([]byte, 64*1024)   // 64KB buffer for scanner
-	scanner.Buffer(buf, 1024*1024) // Max token size 1MB
 
-	var readBytes int64 = 0 // Track bytes read in this chunk
-	// Scan through each line in the chunk and check for keywords and patterns
-	for scanner.Scan() {
-		line := scanner.Text()
-		readBytes += int64(len(line)) + 1
+	// Read whole lines while the next line starts inside this chunk.
+	for position < chunkEnd {
+		rawLine, err := reader.ReadBytes('\n')
+		if len(rawLine) == 0 {
+			if err != nil && err != io.EOF {
+				fmt.Printf("[Worker %d] [ERROR] Failed to read line: %v\n", workerID, err)
+			}
+			return
+		}
+		position += int64(len(rawLine))
+		line := strings.TrimRight(string(rawLine), "\r\n")
+
 		// Check for presence of any keyword in the current line
 		found := false
 		for _, keyword := range keywords {
@@ -128,9 +145,9 @@ func processChunk(filePath string, start, size int64, keywords []string, regex *
 				fmt.Printf("[Worker %d] [FOUND] %s\n", workerID, line)
 			}
 		}
-		// Break if the read bytes exceed the assigned chunk size
-		if size > 0 && readBytes >= size {
-			break
+		if err != nil {
+			// io.EOF after the last line without a trailing newline
+			return
 		}
 	}
 }
